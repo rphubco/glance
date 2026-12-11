@@ -103,7 +103,10 @@ public sealed class ChatReplaceService : IDisposable
     {
         var profile = Globals.Cache.GetProfile(charName, world);
         if (profile?.Data?.Name != null)
+        {
+            Globals.Cache.MarkSeen(charName, world);
             return profile;
+        }
 
         if (charName.Contains('.'))
         {

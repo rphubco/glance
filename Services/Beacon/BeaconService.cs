@@ -124,6 +124,7 @@ public sealed class BeaconService : IDisposable
 
                 Globals.Cache.UpdateFromBeacon(neighbors);
                 _ = TryRefreshTooltip();
+                _ = Globals.Cache.RecheckAsync();
             }
             else
             {

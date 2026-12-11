@@ -44,6 +44,7 @@ public sealed unsafe class NameplateService : IDisposable
                 continue;
             }
             var profile = Globals.Cache.GetProfile(name, world);
+            if (profile?.Data != null) Globals.Cache.MarkSeen(name, world);
 
             if (isRoleplaying)
             {

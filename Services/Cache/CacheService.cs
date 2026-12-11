@@ -15,14 +15,18 @@ using System.Threading.Tasks;
 public sealed class CacheService
 {
     const int VersionCheckMins = 2;
+    const int RecheckMins = 30;
+    const int MaxCacheDays = 7;
+    const int RecheckBatch = 50;
     const string BaseUrl = "https://beacon.rphub.co/profile";
 
     static readonly JsonSerializerOptions Json = new() { PropertyNameCaseInsensitive = true };
 
     readonly ConcurrentDictionary<string, CachedProfile> _profiles = new();
     readonly ConcurrentDictionary<string, bool> _fetching = new();
-    readonly ConcurrentDictionary<string, NeighborInfo> _neighbors = new();
+    readonly ConcurrentDictionary<string, NeighborInfo> _neighbors = new(StringComparer.OrdinalIgnoreCase);
     readonly ConcurrentDictionary<string, DateTime> _versionChecks = new();
+    readonly ConcurrentDictionary<string, (string Name, string World)> _recheck = new();
     readonly string _cacheDir;
 
     public long MyLocalVersion { get; set; } = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
@@ -44,8 +48,14 @@ public sealed class CacheService
             try
             {
                 var profile = JsonSerializer.Deserialize<CachedProfile>(File.ReadAllText(file), Json);
-                if (profile != null)
-                    _profiles[Path.GetFileNameWithoutExtension(file).Replace("_", "@").ToLowerInvariant()] = profile;
+                if (profile == null) continue;
+
+                if (DateTime.UtcNow - profile.FetchedAt > TimeSpan.FromDays(MaxCacheDays))
+                {
+                    File.Delete(file);
+                    continue;
+                }
+                _profiles[Path.GetFileNameWithoutExtension(file).Replace("_", "@").ToLowerInvariant()] = profile;
             }
             catch { }
         }
@@ -54,6 +64,12 @@ public sealed class CacheService
     void SaveToDisk(string key, CachedProfile profile)
     {
         try { File.WriteAllText(Path.Combine(_cacheDir, $"{key.Replace("@", "_").ToLowerInvariant()}.json"), JsonSerializer.Serialize(profile, Json)); }
+        catch { }
+    }
+
+    void DeleteFromDisk(string key)
+    {
+        try { File.Delete(Path.Combine(_cacheDir, $"{key.Replace("@", "_").ToLowerInvariant()}.json")); }
         catch { }
     }
 
@@ -139,9 +155,8 @@ public sealed class CacheService
 
     public bool IsBeaconNeighbor(string name, string world)
     {
-        var searchKey = $"{name}@{world}";
-        return _neighbors.ContainsKey(searchKey) ||
-               _neighbors.Keys.Any(k => k.Equals(searchKey, StringComparison.OrdinalIgnoreCase));
+        var searchKey = $"{name}@{world}".ToLowerInvariant();
+        return _neighbors.ContainsKey(searchKey);
     }
 
     public bool IsStaleNeighbor(string name, string world)
@@ -175,42 +190,45 @@ public sealed class CacheService
 
         if (toFetch.Count == 0) return;
 
-        try
-        {
-            var payload = new { profiles = toFetch.Select(p => new { name = p.Name, world = p.World }).ToArray() };
-            using var req = new HttpRequestMessage(HttpMethod.Post, $"{BaseUrl}/batch")
-            {
-                Headers = { Authorization = new AuthenticationHeaderValue("Bearer", token) },
-                Content = new StringContent(JsonSerializer.Serialize(payload), System.Text.Encoding.UTF8, "application/json")
-            };
-
-            var res = await Globals.Http.SendAsync(req);
-            if (!res.IsSuccessStatusCode) return;
-
-            var batch = JsonSerializer.Deserialize<BatchLookupResponse>(await res.Content.ReadAsStringAsync(), Json);
-            if (batch?.Results == null) return;
-
-            foreach (var (pk, result) in batch.Results)
-            {
-                var k = pk.ToLowerInvariant();
-
-                if (result == null || result.Data == null)
-                {
-                    _profiles[k] = new CachedProfile(null, 0, null, DateTime.UtcNow, result?.Unverified == true);
-                    continue;
-                }
-
-                var profile = new CachedProfile(result.Id, result.Version, result.Data, DateTime.UtcNow, false);
-                _profiles[k] = profile;
-                _versionChecks[k] = DateTime.UtcNow;
-                SaveToDisk(k, profile);
-            }
-        }
+        try { await SendBatch(toFetch, token); }
         catch (Exception e) { Globals.Log.Error($"[ProfileFetch] Batch error: {e.Message}"); }
         finally
         {
             foreach (var (name, world) in toFetch)
                 _fetching.TryRemove($"{name}@{world}".ToLowerInvariant(), out _);
+        }
+    }
+
+    async Task SendBatch(List<(string Name, string World)> list, string token)
+    {
+        var payload = new { profiles = list.Select(p => new { name = p.Name, world = p.World }).ToArray() };
+        using var req = new HttpRequestMessage(HttpMethod.Post, $"{BaseUrl}/batch")
+        {
+            Headers = { Authorization = new AuthenticationHeaderValue("Bearer", token) },
+            Content = new StringContent(JsonSerializer.Serialize(payload), System.Text.Encoding.UTF8, "application/json")
+        };
+
+        var res = await Globals.Http.SendAsync(req);
+        if (!res.IsSuccessStatusCode) return;
+
+        var batch = JsonSerializer.Deserialize<BatchLookupResponse>(await res.Content.ReadAsStringAsync(), Json);
+        if (batch?.Results == null) return;
+
+        foreach (var (pk, result) in batch.Results)
+        {
+            var k = pk.ToLowerInvariant();
+
+            if (result == null || result.Data == null)
+            {
+                _profiles[k] = new CachedProfile(null, 0, null, DateTime.UtcNow, result?.Unverified == true);
+                DeleteFromDisk(k);
+                continue;
+            }
+
+            var profile = new CachedProfile(result.Id, result.Version, result.Data, DateTime.UtcNow, false);
+            _profiles[k] = profile;
+            _versionChecks[k] = DateTime.UtcNow;
+            SaveToDisk(k, profile);
         }
     }
 
@@ -230,9 +248,7 @@ public sealed class CacheService
                 if (_versionChecks.TryGetValue(key, out var last) && DateTime.UtcNow - last < TimeSpan.FromMinutes(VersionCheckMins))
                     return cached;
 
-                var serverVer = await GetServerVersionAsync(name, world);
                 _versionChecks[key] = DateTime.UtcNow;
-                if (serverVer == null || cached.Version >= serverVer) return cached;
             }
         }
 
@@ -265,10 +281,7 @@ public sealed class CacheService
             {
                 var emptyProfile = new CachedProfile(null, 0, null, DateTime.UtcNow, true);
                 _profiles[key] = emptyProfile;
-
-                var filePath = Path.Combine(_cacheDir, $"{key.Replace("@", "_").ToLowerInvariant()}.json");
-                if (File.Exists(filePath)) File.Delete(filePath);
-
+                DeleteFromDisk(key);
                 return emptyProfile;
             }
             if (!res.IsSuccessStatusCode) return _profiles.GetValueOrDefault(key);
@@ -287,8 +300,13 @@ public sealed class CacheService
             var existingVersion = existingProfile?.Version ?? 0;
             var wasUnverified = existingProfile?.Unverified ?? false;
 
-            if (!force && !wasUnverified && result.Version <= existingVersion)
-                return existingProfile;
+            if (!force && !wasUnverified && result.Version <= existingVersion && existingProfile != null)
+            {
+                var confirmed = existingProfile with { FetchedAt = DateTime.UtcNow };
+                _profiles[key] = confirmed;
+                SaveToDisk(key, confirmed);
+                return confirmed;
+            }
 
             var profile = new CachedProfile(result.Id, result.Version, result.Data, DateTime.UtcNow, false);
             _profiles[key] = profile;
@@ -300,23 +318,31 @@ public sealed class CacheService
         finally { if (!force) _fetching.TryRemove(key, out _); }
     }
 
-    async Task<long?> GetServerVersionAsync(string name, string world)
+    public void MarkSeen(string name, string world)
     {
-        try
+        var key = $"{name}@{world}".ToLowerInvariant();
+        if (!_profiles.TryGetValue(key, out var cached) || cached.Data == null) return;
+        if (_recheck.ContainsKey(key) || _fetching.ContainsKey(key)) return;
+
+        if (_neighbors.TryGetValue(key, out var n))
         {
-            var token = Globals.Auth.CurrentJwt;
-            if (string.IsNullOrEmpty(token)) return null;
-
-            using var req = new HttpRequestMessage(HttpMethod.Get, $"{BaseUrl}/version?name={Uri.EscapeDataString(name)}&world={Uri.EscapeDataString(world)}")
-            {
-                Headers = { Authorization = new AuthenticationHeaderValue("Bearer", token) }
-            };
-
-            var res = await Globals.Http.SendAsync(req);
-            if (!res.IsSuccessStatusCode) return null;
-            return JsonSerializer.Deserialize<VersionResponse>(await res.Content.ReadAsStringAsync(), Json)?.Version;
+            if (cached.Version >= n.Version) return;
         }
-        catch { return null; }
+        else if (DateTime.UtcNow - cached.FetchedAt < TimeSpan.FromMinutes(RecheckMins)) return;
+
+        _recheck[key] = (name, world);
+    }
+
+    public async Task RecheckAsync()
+    {
+        var token = Globals.Auth.CurrentJwt;
+        if (string.IsNullOrEmpty(token) || _recheck.IsEmpty) return;
+
+        var batch = _recheck.Take(RecheckBatch).ToList();
+        foreach (var (k, _) in batch) _recheck.TryRemove(k, out _);
+
+        try { await SendBatch(batch.Select(p => p.Value).ToList(), token); }
+        catch (Exception e) { Globals.Log.Error($"[ProfileFetch] Recheck error: {e.Message}"); }
     }
 
     public IEnumerable<(string Name, string World)> GetBeaconNeighbors()
@@ -338,7 +364,6 @@ public sealed class CacheService
         _profiles.Clear();
         _neighbors.Clear();
         _versionChecks.Clear();
+        _recheck.Clear();
     }
-
-    record VersionResponse(int Id, long Version);
 }

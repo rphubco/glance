@@ -335,7 +335,7 @@ public static class ProfileEditor
                     UI.Space(UI.Xs);
                     ImGui.SetNextItemWidth(fieldW * 0.5f);
                     var customRace = (draft.Race == RaceData.CustomRace) ? "" : draft.Race;
-                    if (ImGui.InputTextWithHint("##customRace", "Enter Custom Race...", ref customRace, 32))
+                    if (ImGui.InputTextWithHint("##customRace", "Enter Custom Race...", ref customRace, 50))
                         draft.Race = customRace;
                 }
             }
@@ -361,13 +361,13 @@ public static class ProfileEditor
                         UI.Space(UI.Xs);
                         ImGui.SetNextItemWidth(fieldW * 0.35f);
                         var customClan = (draft.Clan == RaceData.CustomRace) ? "" : draft.Clan;
-                        if (ImGui.InputTextWithHint("##customClan", "Enter Custom Clan...", ref customClan, 32))
+                        if (ImGui.InputTextWithHint("##customClan", "Enter Custom Clan...", ref customClan, 50))
                             draft.Clan = customClan;
                     }
                 }
             }
 
-            Field("Free Company", draft, d => d.FreeCompany, (d, v) => d.FreeCompany = v, 30, fieldW);
+            Field("Free Company", draft, d => d.FreeCompany, (d, v) => d.FreeCompany = v, 60, fieldW);
         }
 
         UI.Space();
@@ -911,7 +911,7 @@ public static class ProfileEditor
                     using (ImRaii.PushColor(ImGuiCol.FrameBg, Theme.ButtonBg))
                     {
                         var desc = h.Description ?? "";
-                        if (ImGui.InputTextMultiline($"##hdesc{i}", ref desc, 300, new Vector2(w - 24 * ImGuiHelpers.GlobalScale, 40 * ImGuiHelpers.GlobalScale))) h.Description = desc;
+                        if (ImGui.InputTextMultiline($"##hdesc{i}", ref desc, 600, new Vector2(w - 24 * ImGuiHelpers.GlobalScale, 40 * ImGuiHelpers.GlobalScale))) h.Description = desc;
                     }
                 }
             }
